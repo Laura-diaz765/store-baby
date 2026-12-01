@@ -625,18 +625,16 @@ async function removeGift(giftId) {
   if (!cloudEnabled && !syncLatestState()) return;
   if (cloudEnabled) {
     try {
-      const reservationsResult = await cloud
-        .from("reservations")
-        .delete()
-        .eq("gift_id", giftId);
-      if (reservationsResult.error) {
-        showToast(`No se pudieron eliminar las reservas: ${reservationsResult.error.message}`, true);
-        return;
-      }
-      await cloud.from("gift_images").delete().eq("id", giftId);
-      const { error } = await cloud.from("gifts").delete().eq("id", giftId);
+      const { error } = await cloud.rpc("delete_gift", {
+        p_gift_id: giftId
+      });
       if (error) {
-        showToast(`No se pudo eliminar el regalo: ${error.message}`, true);
+        showToast(
+          error.code === "PGRST202"
+            ? "Falta configurar en Supabase la función delete_gift."
+            : `No se pudo eliminar el regalo: ${error.message}`,
+          true
+        );
         return;
       }
       if (editingId === giftId) resetForm();
