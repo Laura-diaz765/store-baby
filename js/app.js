@@ -52,6 +52,10 @@ let cloudReady = false;
 let cloudError = "";
 let isAdmin = false;
 let refreshTimer = null;
+let cloudRealtimeChannel = null;
+let cloudRealtimeRefreshTimer = null;
+let seenNotificationIds = new Set();
+let notificationLoadErrorReported = false;
 if (adminStandalone) {
   document.body.classList.add("admin-mode");
   document.title = "Administración | Baby Shower";
@@ -175,17 +179,15 @@ async function loadCloudData(includeImages = true) {
   let giftsResult;
   let reservationsResult;
   let imagesResult;
-  let notificationsResult;
   try {
-    [giftsResult, reservationsResult, imagesResult, notificationsResult] = await Promise.all([
+    [giftsResult, reservationsResult, imagesResult] = await Promise.all([
       cloud.from("gift_inventory")
         .select(includeImages ? "*" : "id,name,total_quantity,reserved_quantity,available_quantity")
         .order("name"),
       cloud.from("reservations").select("*").order("created_at", { ascending: false }),
       includeImages
         ? cloud.from("gift_images").select("id,image_data")
-        : Promise.resolve({ data: null, error: null }),
-      cloud.from("gift_notifications").select("*").order("created_at", { ascending: false })
+        : Promise.resolve({ data: null, error: null })
     ]);
   } catch (error) {
     cloudReady = false;
@@ -193,8 +195,8 @@ async function loadCloudData(includeImages = true) {
     render();
     return false;
   }
-  if (giftsResult.error || reservationsResult.error || imagesResult.error || notificationsResult.error) {
-    const error = giftsResult.error || reservationsResult.error || imagesResult.error || notificationsResult.error;
+  if (giftsResult.error || reservationsResult.error || imagesResult.error) {
+    const error = giftsResult.error || reservationsResult.error || imagesResult.error;
     cloudReady = false;
     cloudError = `No se pudo cargar la lista compartida: ${error.message}`;
     render();
@@ -210,13 +212,35 @@ async function loadCloudData(includeImages = true) {
     state.products = giftsResult.data.map(giftFromCloud);
   }
   state.reservations = reservationsResult.data.map(reservationFromCloud);
-  state.notifications = (notificationsResult.data || []).map((notification) => ({
-    id: notification.id,
-    giftName: notification.gift_name,
-    userId: notification.guest_user_id,
-    quantity: notification.quantity,
-    createdAt: notification.created_at
-  }));
+  if (!adminStandalone) {
+    const { data: notifications, error: notificationError } = await cloud
+      .from("gift_notifications")
+      .select("id,guest_user_id,gift_name,quantity,created_at")
+      .order("created_at", { ascending: false });
+    if (notificationError) {
+      if (!notificationLoadErrorReported) {
+        showToast("No se pudieron cargar los avisos. Verifica la migración de notificaciones en Supabase.", true);
+        notificationLoadErrorReported = true;
+      }
+      state.notifications = [];
+    } else {
+      state.notifications = notifications.map((notification) => ({
+        id: notification.id,
+        giftName: notification.gift_name,
+        userId: notification.guest_user_id,
+        quantity: notification.quantity,
+        createdAt: notification.created_at
+      }));
+      const newNotifications = state.notifications.filter((notification) =>
+        notification.userId === cloudSession.user.id && !seenNotificationIds.has(notification.id));
+      state.notifications.forEach((notification) => seenNotificationIds.add(notification.id));
+      if (newNotifications.length) {
+        showToast(newNotifications.length === 1
+          ? `El regalo «${newNotifications[0].giftName}» fue retirado de la lista. Puedes escoger otro.`
+          : `Se retiraron ${newNotifications.length} regalos que habías escogido. Puedes escoger otros.`);
+      }
+    }
+  }
   cloudReady = true;
   cloudError = "";
   render();
@@ -255,22 +279,42 @@ async function initCloud() {
     }
     isAdmin = cloudSession?.user?.app_metadata?.role === "admin";
     await loadCloudData();
+    subscribeToCloudChanges();
     clearInterval(refreshTimer);
     refreshTimer = window.setInterval(() => {
-      if (!document.hidden && cloudReady) {
-        loadCloudData(false).catch((error) => {
-          cloudReady = false;
-          cloudError = `No se pudo actualizar la lista compartida: ${error.message}`;
-          render();
-        });
-      }
-    }, 6000);
+      if (!document.hidden) refreshCloudData();
+    }, 4000);
   } catch (error) {
     cloudReady = false;
     cloudError = `No se pudo conectar con Supabase: ${error.message}`;
     render();
     showToast(cloudError, true);
   }
+}
+
+function refreshCloudData(includeImages = false) {
+  if (!cloud || !cloudSession) return;
+  loadCloudData(includeImages).catch((error) => {
+    cloudReady = false;
+    cloudError = `No se pudo actualizar la lista compartida: ${error.message}`;
+    render();
+  });
+}
+
+function subscribeToCloudChanges() {
+  if (!cloud) return;
+  if (cloudRealtimeChannel) cloud.removeChannel(cloudRealtimeChannel);
+  cloudRealtimeChannel = cloud
+    .channel("baby-shower-list-updates")
+    .on("postgres_changes", { event: "*", schema: "public", table: "gifts" }, scheduleCloudRefresh)
+    .on("postgres_changes", { event: "*", schema: "public", table: "gift_images" }, scheduleCloudRefresh)
+    .on("postgres_changes", { event: "*", schema: "public", table: "reservations" }, scheduleCloudRefresh)
+    .subscribe();
+}
+
+function scheduleCloudRefresh() {
+  clearTimeout(cloudRealtimeRefreshTimer);
+  cloudRealtimeRefreshTimer = window.setTimeout(() => refreshCloudData(true), 250);
 }
 
 function element(tag, className, text) {
@@ -412,13 +456,17 @@ function renderHistory() {
     const row = element("article", "history-row history-notification");
     const details = element("div");
     details.append(element("div", "history-name", notification.giftName));
-    details.append(element("div", "history-meta", "El organizador retiró este regalo de la lista."));
+    details.append(element("div", "history-meta", "Este regalo fue retirado de la lista por el organizador."));
     const quantity = element("span", "history-qty", `× ${notification.quantity}`);
-    const status = element("span", "history-status removed", "Puedes escoger otro");
-    row.append(details, quantity, status);
+    const chooseAnother = element("button", "button secondary small history-notification-dismiss", "Puedes escoger otro");
+    chooseAnother.type = "button";
+    chooseAnother.setAttribute("aria-label", `Quitar aviso de ${notification.giftName} y escoger otro regalo`);
+    chooseAnother.addEventListener("click", () => dismissGiftNotification(notification.id));
+    row.append(details, quantity, chooseAnother);
     history.append(row);
   });
   const mine = state.reservations.filter((reservation) => reservation.status === "active"
+    && state.products.some((gift) => gift.id === reservation.giftId)
     && (cloudEnabled
       ? reservation.userId === cloudSession?.user.id
       : belongsToCurrentGuest(reservation)))
@@ -443,6 +491,43 @@ function renderHistory() {
     row.append(release);
     history.append(row);
   });
+}
+
+async function dismissGiftNotification(notificationId) {
+  if (cloudEnabled) {
+    if (!cloudReady || !cloudSession) {
+      showToast("La lista aún se está conectando. Inténtalo en un momento.", true);
+      return;
+    }
+    try {
+      const { error } = await cloud
+        .from("gift_notifications")
+        .delete()
+        .eq("id", notificationId)
+        .eq("guest_user_id", cloudSession.user.id);
+      if (error) {
+        showToast(`No se pudo quitar el aviso: ${error.message}`, true);
+        return;
+      }
+      state.notifications = (state.notifications || []).filter((notification) => notification.id !== notificationId);
+      render();
+      showToast("Aviso quitado. Puedes escoger otro regalo de la lista.");
+    } catch (error) {
+      showToast(`No se pudo quitar el aviso: ${error.message}`, true);
+    }
+    return;
+  }
+  if (!syncLatestState()) return;
+  const index = (state.notifications || []).findIndex((notification) =>
+    notification.id === notificationId && notification.userId === guestId);
+  if (index < 0) return;
+  const [notification] = state.notifications.splice(index, 1);
+  if (!saveState()) {
+    state.notifications.splice(index, 0, notification);
+    return;
+  }
+  render();
+  showToast("Aviso quitado. Puedes escoger otro regalo de la lista.");
 }
 
 function giftName(id) {
@@ -500,21 +585,38 @@ function renderAdmin() {
   list.replaceChildren();
   reservationsList.replaceChildren();
   const activeReservations = state.reservations
-    .filter((reservation) => reservation.status === "active")
+    .filter((reservation) => reservation.status === "active"
+      && state.products.some((gift) => gift.id === reservation.giftId))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  if (!activeReservations.length) {
+  const groupedReservations = new Map();
+  activeReservations.forEach((reservation) => {
+    const gift = state.products.find((product) => product.id === reservation.giftId);
+    if (!gift) return;
+    const group = groupedReservations.get(gift.id) || {
+      giftName: gift.name,
+      quantity: 0,
+      reservations: 0,
+      latestCreatedAt: reservation.createdAt
+    };
+    group.quantity += reservation.quantity;
+    group.reservations += 1;
+    groupedReservations.set(gift.id, group);
+  });
+  const reservationGroups = Array.from(groupedReservations.values());
+  if (!reservationGroups.length) {
     reservationsList.append(element("div", "empty", "Todavía no hay regalos que llevarán."));
   } else {
-    activeReservations.forEach((reservation) => {
-      const row = element("article", "admin-reservation");
+    reservationGroups.forEach((group) => {
+      const row = element("article", "admin-reservation chosen");
       const details = element("div");
-      details.append(element("div", "admin-name", reservation.giftName || giftName(reservation.giftId)));
-      const date = new Date(reservation.createdAt);
+      details.append(element("div", "admin-name", group.giftName));
+      const date = new Date(group.latestCreatedAt);
       const dateLabel = Number.isNaN(date.getTime())
         ? ""
         : new Intl.DateTimeFormat("es", { dateStyle: "medium", timeStyle: "short" }).format(date);
-      details.append(element("div", "admin-stock", `${reservation.guest || "Invitado"}${dateLabel ? ` · ${dateLabel}` : ""}`));
-      row.append(details, element("span", "history-qty", `× ${reservation.quantity}`));
+      const bookingLabel = `${group.reservations} ${group.reservations === 1 ? "reserva" : "reservas"}`;
+      details.append(element("div", "admin-stock", `${bookingLabel}${dateLabel ? ` · Última: ${dateLabel}` : ""}`));
+      row.append(details, element("span", "history-qty", `× ${group.quantity}`));
       reservationsList.append(row);
     });
   }
@@ -539,7 +641,7 @@ function renderAdmin() {
   filteredProducts.forEach((gift) => {
     const active = activeQuantity(gift.id);
     const available = availableQuantity(gift);
-    const item = element("article", "admin-item");
+    const item = element("article", active > 0 ? "admin-item chosen" : "admin-item");
     const thumb = element("div", "admin-thumb");
     renderGiftVisual(thumb, gift, "");
     const info = element("div");
@@ -819,10 +921,20 @@ if (giftImage) giftImage.addEventListener("change", async (event) => {
 });
 window.addEventListener("storage", (event) => {
   if (event.key === STORAGE_KEY) {
+    const oldNotificationIds = new Set((state.notifications || []).map((notification) => notification.id));
     state = loadState();
     render();
     renderAdmin();
+    const newNotification = (state.notifications || []).find((notification) =>
+      notification.userId === guestId && !oldNotificationIds.has(notification.id));
+    if (newNotification) {
+      showToast(`El regalo «${newNotification.giftName}» fue retirado de la lista. Puedes escoger otro.`);
+    }
   }
+});
+window.addEventListener("focus", () => refreshCloudData(true));
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refreshCloudData(true);
 });
 if (!cloudEnabled && readStorage(STORAGE_KEY) === null) saveState();
 migrateLegacyGiftList();
