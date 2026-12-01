@@ -88,7 +88,7 @@ function migrateLegacyGiftList() {
 function loadState() {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    if (!saved) return { products: STARTER_GIFTS.map((gift) => ({ ...gift, id: makeId() })), reservations: [] };
+    if (!saved) return { products: STARTER_GIFTS.map((gift) => ({ ...gift, id: makeId() })), reservations: [], notifications: [] };
     const parsed = JSON.parse(saved);
     if (!Array.isArray(parsed.products) || !Array.isArray(parsed.reservations)) throw new Error("Formato de lista no válido.");
     return {
@@ -100,10 +100,13 @@ function loadState() {
           quantity: gift.quantity,
           image: typeof gift.image === "string" && !gift.image.startsWith("assets/regalos/") ? gift.image : ""
         })),
-      reservations: parsed.reservations.filter((reservation) => reservation && typeof reservation.id === "string" && typeof reservation.giftId === "string" && typeof reservation.guest === "string" && Number.isInteger(reservation.quantity) && reservation.quantity > 0 && ["active", "released"].includes(reservation.status))
+      reservations: parsed.reservations.filter((reservation) => reservation && typeof reservation.id === "string" && typeof reservation.giftId === "string" && typeof reservation.guest === "string" && Number.isInteger(reservation.quantity) && reservation.quantity > 0 && ["active", "released"].includes(reservation.status)),
+      notifications: Array.isArray(parsed.notifications)
+        ? parsed.notifications.filter((notification) => notification && typeof notification.id === "string" && typeof notification.giftName === "string")
+        : []
     };
   } catch {
-    return { products: STARTER_GIFTS.map((gift) => ({ ...gift, id: makeId() })), reservations: [] };
+    return { products: STARTER_GIFTS.map((gift) => ({ ...gift, id: makeId() })), reservations: [], notifications: [] };
   }
 }
 
@@ -172,15 +175,17 @@ async function loadCloudData(includeImages = true) {
   let giftsResult;
   let reservationsResult;
   let imagesResult;
+  let notificationsResult;
   try {
-    [giftsResult, reservationsResult, imagesResult] = await Promise.all([
+    [giftsResult, reservationsResult, imagesResult, notificationsResult] = await Promise.all([
       cloud.from("gift_inventory")
         .select(includeImages ? "*" : "id,name,total_quantity,reserved_quantity,available_quantity")
         .order("name"),
       cloud.from("reservations").select("*").order("created_at", { ascending: false }),
       includeImages
         ? cloud.from("gift_images").select("id,image_data")
-        : Promise.resolve({ data: null, error: null })
+        : Promise.resolve({ data: null, error: null }),
+      cloud.from("gift_notifications").select("*").order("created_at", { ascending: false })
     ]);
   } catch (error) {
     cloudReady = false;
@@ -188,8 +193,8 @@ async function loadCloudData(includeImages = true) {
     render();
     return false;
   }
-  if (giftsResult.error || reservationsResult.error || imagesResult.error) {
-    const error = giftsResult.error || reservationsResult.error || imagesResult.error;
+  if (giftsResult.error || reservationsResult.error || imagesResult.error || notificationsResult.error) {
+    const error = giftsResult.error || reservationsResult.error || imagesResult.error || notificationsResult.error;
     cloudReady = false;
     cloudError = `No se pudo cargar la lista compartida: ${error.message}`;
     render();
@@ -205,6 +210,13 @@ async function loadCloudData(includeImages = true) {
     state.products = giftsResult.data.map(giftFromCloud);
   }
   state.reservations = reservationsResult.data.map(reservationFromCloud);
+  state.notifications = (notificationsResult.data || []).map((notification) => ({
+    id: notification.id,
+    giftName: notification.gift_name,
+    userId: notification.guest_user_id,
+    quantity: notification.quantity,
+    createdAt: notification.created_at
+  }));
   cloudReady = true;
   cloudError = "";
   render();
@@ -392,12 +404,26 @@ function renderHistory() {
     history.append(element("div", "empty", "El historial aparecerá cuando conectemos con la lista."));
     return;
   }
+  const notifications = (state.notifications || []).filter((notification) =>
+    cloudEnabled
+      ? notification.userId === cloudSession?.user.id
+      : notification.userId === guestId);
+  notifications.forEach((notification) => {
+    const row = element("article", "history-row history-notification");
+    const details = element("div");
+    details.append(element("div", "history-name", notification.giftName));
+    details.append(element("div", "history-meta", "El organizador retiró este regalo de la lista."));
+    const quantity = element("span", "history-qty", `× ${notification.quantity}`);
+    const status = element("span", "history-status removed", "Puedes escoger otro");
+    row.append(details, quantity, status);
+    history.append(row);
+  });
   const mine = state.reservations.filter((reservation) => reservation.status === "active"
     && (cloudEnabled
       ? reservation.userId === cloudSession?.user.id
       : belongsToCurrentGuest(reservation)))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  if (!mine.length) {
+  if (!mine.length && !notifications.length) {
     history.append(element("div", "empty", "Todavía no has escogido ningún regalo. Cuando reserves uno, aquí quedará tu historial."));
     return;
   }
@@ -648,11 +674,23 @@ async function removeGift(giftId) {
   const index = state.products.findIndex((gift) => gift.id === giftId);
   if (index < 0) return;
   const previousReservations = state.reservations.filter((reservation) => reservation.giftId === giftId);
+  const previousNotifications = state.notifications || [];
   const [removed] = state.products.splice(index, 1);
   state.reservations = state.reservations.filter((reservation) => reservation.giftId !== giftId);
+  state.notifications = [
+    ...previousNotifications,
+    ...previousReservations.map((reservation) => ({
+      id: makeId(),
+      giftName: removed.name,
+      userId: reservation.userId || guestId,
+      quantity: reservation.quantity,
+      createdAt: new Date().toISOString()
+    }))
+  ];
   if (!saveState()) {
     state.products.splice(index, 0, removed);
     state.reservations.push(...previousReservations);
+    state.notifications = previousNotifications;
     return;
   }
   if (editingId === giftId) resetForm();
