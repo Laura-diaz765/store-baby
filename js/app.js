@@ -525,8 +525,9 @@ function renderAdmin() {
     edit.addEventListener("click", () => startEdit(gift));
     const remove = element("button", "button danger small", "Eliminar");
     remove.type = "button";
-    remove.disabled = active > 0;
-    remove.title = active > 0 ? "No se puede eliminar mientras haya regalos apartados." : "Eliminar regalo";
+    remove.title = active > 0
+      ? "Eliminar también las reservas asociadas a este regalo"
+      : "Eliminar regalo";
     remove.addEventListener("click", () => removeGift(gift.id));
     actions.append(edit, remove);
     item.append(thumb, info, actions);
@@ -576,10 +577,6 @@ async function saveGift(event) {
     render();
     return;
   }
-  if (existing && quantity < activeQuantity(existing.id)) {
-    showToast(`No puedes dejar menos de ${activeQuantity(existing.id)} unidades: esa cantidad ya está apartada.`, true);
-    return;
-  }
   const giftValues = {
     name,
     total_quantity: quantity,
@@ -626,12 +623,17 @@ async function removeGift(giftId) {
     return;
   }
   if (!cloudEnabled && !syncLatestState()) return;
-  if (activeQuantity(giftId) > 0) {
-    showToast("Libera primero las unidades apartadas antes de eliminar este regalo.", true);
-    return;
-  }
   if (cloudEnabled) {
     try {
+      const reservationsResult = await cloud
+        .from("reservations")
+        .delete()
+        .eq("gift_id", giftId);
+      if (reservationsResult.error) {
+        showToast(`No se pudieron eliminar las reservas: ${reservationsResult.error.message}`, true);
+        return;
+      }
+      await cloud.from("gift_images").delete().eq("id", giftId);
       const { error } = await cloud.from("gifts").delete().eq("id", giftId);
       if (error) {
         showToast(`No se pudo eliminar el regalo: ${error.message}`, true);
@@ -647,9 +649,12 @@ async function removeGift(giftId) {
   }
   const index = state.products.findIndex((gift) => gift.id === giftId);
   if (index < 0) return;
+  const previousReservations = state.reservations.filter((reservation) => reservation.giftId === giftId);
   const [removed] = state.products.splice(index, 1);
+  state.reservations = state.reservations.filter((reservation) => reservation.giftId !== giftId);
   if (!saveState()) {
     state.products.splice(index, 0, removed);
+    state.reservations.push(...previousReservations);
     return;
   }
   if (editingId === giftId) resetForm();
